@@ -1,0 +1,525 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  VPC with two public subnets and an internet-facing Application Load Balancer.
+  HTTP redirects to HTTPS. Every HTTPS request, for any path, is forwarded to
+  a Lambda function that returns the request's method, path, headers, and
+  query parameters as JSON. The HTTPS listener uses an ACM certificate
+  (DNS-validated) issued for a Route 53-hosted domain. ALB access and
+  connection logs are shipped to CloudWatch Logs with 1-day retention.
+
+Parameters:
+  DomainName:
+    Type: String
+    Description: >
+      Fully qualified domain name to create in Route 53 (e.g. app.example.com).
+      Must fall within the hosted zone selected below. Do NOT include a
+      trailing dot (use "app.example.com", not "app.example.com.").
+    AllowedPattern: '^(?!-)[A-Za-z0-9-]{1,63}(?<!-)(\.[A-Za-z0-9-]{1,63}(?<!-))+$'
+    ConstraintDescription: >-
+      Must be a valid fully qualified domain name without a trailing dot
+      (e.g. app.example.com, not app.example.com.).
+
+  HostedZoneId:
+    Type: AWS::Route53::HostedZone::Id
+    Description: >
+      Route 53 public hosted zone that DomainName belongs to. CloudFormation
+      renders this as a dropdown of your account's existing hosted zones, so
+      no zone ID needs to be looked up or typed by hand.
+
+  AlbSecurityPolicy:
+    Type: String
+    Description: >
+      TLS security policy for the ALB HTTPS listener. Policies with "PQ" in
+      the name negotiate a post-quantum / hybrid key exchange (ML-KEM) with
+      capable clients while remaining backward compatible. Defaults to the
+      strictest PQ policy (TLS 1.3 only, no fallback to TLS 1.2 or earlier) --
+      pick a "...1-2-..." PQ policy instead if TLS 1.2-only clients must
+      still connect.
+    AllowedValues:
+      # AWS-recommended post-quantum policies (2025-09)
+      - ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09
+      - ELBSecurityPolicy-TLS13-1-3-PQ-2025-09
+      - ELBSecurityPolicy-TLS13-1-2-PQ-2025-09
+      - ELBSecurityPolicy-TLS13-1-2-Ext2-PQ-2025-09
+      - ELBSecurityPolicy-TLS13-1-2-Ext1-PQ-2025-09
+      - ELBSecurityPolicy-TLS13-1-0-PQ-2025-09
+      # FIPS + post-quantum policies (2025-09)
+      - ELBSecurityPolicy-TLS13-1-3-FIPS-PQ-2025-09
+      - ELBSecurityPolicy-TLS13-1-2-FIPS-PQ-2025-09
+      - ELBSecurityPolicy-TLS13-1-2-Res-FIPS-PQ-2025-09
+      # Standard (non-PQ) policies
+      - ELBSecurityPolicy-TLS13-1-2-Res-2021-06
+      - ELBSecurityPolicy-TLS13-1-2-2021-06
+      - ELBSecurityPolicy-TLS13-1-3-2021-06
+      - ELBSecurityPolicy-FS-1-2-Res-2020-10
+    Default: ELBSecurityPolicy-TLS13-1-3-PQ-2025-09
+
+  AllowedCidr:
+    Type: String
+    Description: >
+      CIDR block allowed to reach the ALB on ports 80/443 (e.g. 203.0.113.0/24).
+      Leave empty to allow access from anywhere (0.0.0.0/0).
+    Default: ''
+    AllowedPattern: '^$|^(\d{1,3}\.){3}\d{1,3}/\d{1,2}$'
+    ConstraintDescription: Must be empty, or a valid CIDR block (e.g. 203.0.113.0/24).
+
+Conditions:
+  HasAllowedCidr: !Not [!Equals [!Ref AllowedCidr, '']]
+
+Mappings:
+  SubnetConfig:
+    VPC:
+      CIDR: 10.0.0.0/16
+    Public1:
+      CIDR: 10.0.0.0/24
+    Public2:
+      CIDR: 10.0.1.0/24
+
+Resources:
+
+  # ---------------------------------------------------------------------
+  # Networking
+  # ---------------------------------------------------------------------
+
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !FindInMap [SubnetConfig, VPC, CIDR]
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-vpc'
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-igw'
+
+  InternetGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref VPC
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: !FindInMap [SubnetConfig, Public1, CIDR]
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-public-1'
+
+  PublicSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      AvailabilityZone: !Select [1, !GetAZs '']
+      CidrBlock: !FindInMap [SubnetConfig, Public2, CIDR]
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-public-2'
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-public-rt'
+
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnet1RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet1
+      RouteTableId: !Ref PublicRouteTable
+
+  PublicSubnet2RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet2
+      RouteTableId: !Ref PublicRouteTable
+
+  # ---------------------------------------------------------------------
+  # DNS + Certificate
+  # ---------------------------------------------------------------------
+
+  Certificate:
+    Type: AWS::CertificateManager::Certificate
+    Properties:
+      DomainName: !Ref DomainName
+      ValidationMethod: DNS
+      DomainValidationOptions:
+        - DomainName: !Ref DomainName
+          HostedZoneId: !Ref HostedZoneId
+
+  DnsRecord:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref DomainName
+      Type: A
+      AliasTarget:
+        DNSName: !GetAtt LoadBalancer.DNSName
+        HostedZoneId: !GetAtt LoadBalancer.CanonicalHostedZoneID
+        EvaluateTargetHealth: true
+
+  # ---------------------------------------------------------------------
+  # Logging
+  # ---------------------------------------------------------------------
+
+  AlbLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/alb/${AWS::StackName}'
+      RetentionInDays: 1
+
+  # Delivers ALB access logs (via a log delivery source) into the CloudWatch
+  # Logs group above.
+  AlbLogDeliverySource:
+    Type: AWS::Logs::DeliverySource
+    Properties:
+      Name: !Sub '${AWS::StackName}-alb-log-source'
+      LogType: ALB_ACCESS_LOGS
+      ResourceArn: !Ref LoadBalancer
+
+  AlbLogDeliveryDestination:
+    Type: AWS::Logs::DeliveryDestination
+    Properties:
+      Name: !Sub '${AWS::StackName}-alb-log-destination'
+      DestinationResourceArn: !GetAtt AlbLogGroup.Arn
+
+  AlbLogDelivery:
+    Type: AWS::Logs::Delivery
+    Properties:
+      DeliverySourceName: !Ref AlbLogDeliverySource
+      DeliveryDestinationArn: !GetAtt AlbLogDeliveryDestination.Arn
+
+  # Connection logs are a separate log type from access logs. Field 13
+  # (tls_keyexchange) is where the negotiated TLS key exchange group shows
+  # up -- including PQ hybrid groups like X25519MLKEM768 -- which never
+  # appears in access logs.
+  AlbConnectionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/alb/${AWS::StackName}/connection'
+      RetentionInDays: 1
+
+  AlbConnectionLogDeliverySource:
+    Type: AWS::Logs::DeliverySource
+    Properties:
+      Name: !Sub '${AWS::StackName}-alb-conn-log-source'
+      LogType: ALB_CONNECTION_LOGS
+      ResourceArn: !Ref LoadBalancer
+
+  AlbConnectionLogDeliveryDestination:
+    Type: AWS::Logs::DeliveryDestination
+    Properties:
+      Name: !Sub '${AWS::StackName}-alb-conn-log-destination'
+      DestinationResourceArn: !GetAtt AlbConnectionLogGroup.Arn
+
+  AlbConnectionLogDelivery:
+    Type: AWS::Logs::Delivery
+    Properties:
+      DeliverySourceName: !Ref AlbConnectionLogDeliverySource
+      DeliveryDestinationArn: !GetAtt AlbConnectionLogDeliveryDestination.Arn
+
+  # Counts connections that completed a TLS 1.3 handshake using a classical
+  # (non-PQ) key exchange group. JSON metric filter patterns can't express
+  # "does not contain MLKEM", so this matches the closed set of classical
+  # group names TLS 1.3 can fall back to instead (the PQ hybrid groups --
+  # X25519MLKEM768, SecP256r1MLKEM768, SecP384r1MLKEM1024 -- all contain
+  # "MLKEM" and so never match any of these exact values). Emits 0 on log
+  # events that don't match, so periods with only PQ (or no) traffic still
+  # produce a data point of 0 rather than no data.
+  LegacyKeyExchangeMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref AlbConnectionLogGroup
+      FilterPattern: >-
+        { $.tls_keyexchange = "x25519" || $.tls_keyexchange = "secp256r1" ||
+        $.tls_keyexchange = "secp384r1" || $.tls_keyexchange = "secp521r1" }
+      MetricTransformations:
+        - MetricName: LegacyKeyExchangeCount
+          MetricNamespace: !Sub '${AWS::StackName}/TLS'
+          MetricValue: '1'
+          DefaultValue: 0
+
+  # ALARM when at least one legacy (non-PQ) handshake was seen in the past
+  # day; OK once a full day passes with none. Period=300 (5 min) with
+  # EvaluationPeriods=288 (288 * 5min = 1 day) and DatapointsToAlarm=1 means
+  # ALARM fires as soon as any one of the last 288 five-minute buckets has
+  # Sum > 0, i.e. within minutes of a legacy handshake. 300 * 288 = 86400,
+  # which is the maximum CloudWatch allows for Period * EvaluationPeriods
+  # when Period < 3600s -- a 1-day lookback is as far as 5-minute checks
+  # can reach; a longer lookback (e.g. 7 days) requires a coarser period
+  # (e.g. 3600s) instead.
+  #
+  # This is intentionally as long as the 1-day log retention above, not
+  # longer: the metric filter emits its data point at ingestion time, so
+  # that data point would normally outlive the log line it came from, but
+  # here the alarm's own window happens to match retention anyway.
+  # TreatMissingData is "ignore" per request: if there's no data at all for
+  # the whole evaluation window (e.g. the metric has never fired), the
+  # alarm holds its previous state instead of switching to
+  # INSUFFICIENT_DATA or OK.
+  LegacyKeyExchangeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${AWS::StackName}-legacy-key-exchange'
+      AlarmDescription: >
+        ALARM when any client has negotiated a non-post-quantum TLS key
+        exchange with the ALB in the past day. OK once a full day passes
+        with no such connections. Re-evaluated every 5 minutes.
+      Namespace: !Sub '${AWS::StackName}/TLS'
+      MetricName: LegacyKeyExchangeCount
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 288
+      DatapointsToAlarm: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: ignore
+
+  # At-a-glance view of legacy (non-PQ) key exchange activity: alarm
+  # status, the metric it's based on, and the raw connection log events
+  # behind it. Deliberately doesn't try to show user_agent -- a Logs
+  # Insights dashboard widget can only query one log group's own fields,
+  # with no relational join across log groups, so it can't reproduce what
+  # find_legacy_clients.sh does (joining connection logs to access logs on
+  # conn_trace_id). That script remains the way to identify specific
+  # clients; this dashboard is for noticing that legacy traffic exists.
+  LegacyKeyExchangeDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub '${AWS::StackName}-pq-tls'
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            {
+              "type": "alarm",
+              "x": 0,
+              "y": 0,
+              "width": 8,
+              "height": 6,
+              "properties": {
+                "title": "Legacy key exchange alarm",
+                "alarms": ["${LegacyKeyExchangeAlarm.Arn}"]
+              }
+            },
+            {
+              "type": "metric",
+              "x": 8,
+              "y": 0,
+              "width": 16,
+              "height": 6,
+              "properties": {
+                "title": "Legacy (non-PQ) key exchange count",
+                "view": "timeSeries",
+                "region": "${AWS::Region}",
+                "period": 300,
+                "stat": "Sum",
+                "metrics": [
+                  ["${AWS::StackName}/TLS", "LegacyKeyExchangeCount"]
+                ],
+                "yAxis": {
+                  "left": { "min": 0 }
+                }
+              }
+            },
+            {
+              "type": "text",
+              "x": 0,
+              "y": 6,
+              "width": 24,
+              "height": 2,
+              "properties": {
+                "markdown": "**Looking for which client (user agent) sent these?** This table only has fields from the connection log group, which doesn't include `user_agent` -- that field lives in the separate access log group (`${AlbLogGroup}`), joined on `conn_trace_id`. Run `./find_legacy_clients.sh --profile <profile> --region ${AWS::Region} --connection-log-group ${AlbConnectionLogGroup} --access-log-group ${AlbLogGroup} --days 1` to get a per-user-agent breakdown."
+              }
+            },
+            {
+              "type": "log",
+              "x": 0,
+              "y": 8,
+              "width": 24,
+              "height": 8,
+              "properties": {
+                "title": "Recent legacy (non-PQ) connection events",
+                "region": "${AWS::Region}",
+                "view": "table",
+                "query": "SOURCE '${AlbConnectionLogGroup}' | fields time, client_ip, tls_keyexchange, tls_protocol, conn_trace_id, @aws.region, @aws.tag.Name | filter tls_keyexchange = \"x25519\" or tls_keyexchange = \"secp256r1\" or tls_keyexchange = \"secp384r1\" or tls_keyexchange = \"secp521r1\" | sort time desc | limit 50"
+              }
+            }
+          ]
+        }
+
+  # ---------------------------------------------------------------------
+  # ALB
+  # ---------------------------------------------------------------------
+
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow inbound HTTP/HTTPS, restricted to AllowedCidr if set
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: !If [HasAllowedCidr, !Ref AllowedCidr, 0.0.0.0/0]
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: !If [HasAllowedCidr, !Ref AllowedCidr, 0.0.0.0/0]
+      SecurityGroupEgress:
+        - IpProtocol: '-1'
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-alb-sg'
+
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub '${AWS::StackName}-alb'
+      Scheme: internet-facing
+      Type: application
+      IpAddressType: ipv4
+      SecurityGroups:
+        - !Ref AlbSecurityGroup
+      Subnets:
+        - !Ref PublicSubnet1
+        - !Ref PublicSubnet2
+      LoadBalancerAttributes:
+        # Injects x-amzn-tls-kx (negotiated key exchange group, including PQ
+        # hybrid groups) and x-amzn-tls-version-and-cipher-suite into every
+        # request forwarded to targets, so the stat Lambda can report them.
+        - Key: routing.http.x_amzn_tls_kx.enabled
+          Value: 'true'
+        - Key: routing.http.x_amzn_tls_version_and_cipher_suite.enabled
+          Value: 'true'
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-alb'
+
+  HttpListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: redirect
+          RedirectConfig:
+            Protocol: HTTPS
+            Port: '443'
+            StatusCode: HTTP_301
+
+  HttpsListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    DependsOn: StatFunctionPermission
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 443
+      Protocol: HTTPS
+      SslPolicy: !Ref AlbSecurityPolicy
+      Certificates:
+        - CertificateArn: !Ref Certificate
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref StatTargetGroup
+
+  # ---------------------------------------------------------------------
+  # /stat Lambda
+  # ---------------------------------------------------------------------
+
+  StatFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-stat'
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 10
+      InlineCode: |
+        import json
+
+        def handler(event, context):
+            # Multi-value headers/query params are enabled on the target
+            # group, so every header and query param value the ALB saw
+            # is visible here (not just the last one for repeated keys).
+            details = {
+                'httpMethod': event.get('httpMethod'),
+                'path': event.get('path'),
+                'multiValueQueryStringParameters': event.get('multiValueQueryStringParameters'),
+                'multiValueHeaders': event.get('multiValueHeaders'),
+                'isBase64Encoded': event.get('isBase64Encoded'),
+                'body': event.get('body'),
+                'requestContext': event.get('requestContext'),
+            }
+            body = json.dumps(details, indent=2, default=str)
+            return {
+                'statusCode': 200,
+                'statusDescription': '200 OK',
+                'isBase64Encoded': False,
+                'multiValueHeaders': {
+                    'Content-Type': ['application/json'],
+                    # Wildcard so the demo page can be opened from file://
+                    # (browsers send "Origin: null" there, which "*" also
+                    # matches) as well as from any https:// host.
+                    'Access-Control-Allow-Origin': ['*'],
+                    'Access-Control-Allow-Methods': ['GET']
+                },
+                'body': body
+            }
+
+  # Permission must exist before the target group registers the Lambda as a
+  # target (registration itself calls lambda:InvokeFunction permission
+  # checks). The target group's ARN has a random suffix only known after
+  # creation, so SourceArn uses a wildcard on the known name instead --
+  # Lambda compares SourceArn with StringLike, so this is supported -- which
+  # avoids a circular dependency between the two resources.
+  StatFunctionPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref StatFunction
+      Action: lambda:InvokeFunction
+      Principal: elasticloadbalancing.amazonaws.com
+      SourceArn: !Sub 'arn:${AWS::Partition}:elasticloadbalancing:${AWS::Region}:${AWS::AccountId}:targetgroup/${AWS::StackName}-stat/*'
+      SourceAccount: !Ref AWS::AccountId
+
+  StatTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    DependsOn: StatFunctionPermission
+    Properties:
+      Name: !Sub '${AWS::StackName}-stat'
+      TargetType: lambda
+      HealthCheckEnabled: false
+      Targets:
+        - Id: !GetAtt StatFunction.Arn
+      TargetGroupAttributes:
+        - Key: lambda.multi_value_headers.enabled
+          Value: 'true'
+
+Outputs:
+  SiteUrl:
+    Description: HTTPS URL for the configured domain
+    Value: !Sub 'https://${DomainName}'
+
+  LogGroupName:
+    Description: CloudWatch Logs group receiving ALB access logs
+    Value: !Ref AlbLogGroup

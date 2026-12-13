@@ -1,3 +1,7 @@
+NOTE: See also the blog post about the same topic
+
+https://carriagereturn.nl/aws/tls/post-quantum/key-exchange/2026/12/13/post-quantum.html
+
 # AWS ALB post-quantum key exchange demo
 
 AWS ALB security policies with "PQ" in the name (e.g.

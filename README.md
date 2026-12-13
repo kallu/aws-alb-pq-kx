@@ -1,223 +1,162 @@
-# PQ-TLS behaviour — commands and results
+# AWS ALB post-quantum key exchange demo
 
+AWS ALB security policies with "PQ" in the name (e.g.
+`ELBSecurityPolicy-TLS13-1-3-PQ-2025-09`) can negotiate a post-quantum
+hybrid key exchange — a classical group (like `x25519`) combined with
+ML-KEM, a lattice-based algorithm resistant to quantum attacks. This
+protects against "harvest now, decrypt later": someone recording encrypted
+traffic today, to decrypt later once a quantum computer can break classical
+key exchange.
 
-```
-curl -s https://pq.carriagereturn.nl/ | python3 -m json.tool
-{
-    "httpMethod": "GET",
-    "path": "/",
-    "multiValueQueryStringParameters": {},
-    "multiValueHeaders": {
-        "accept": ["*/*"],
-        "host": ["pq.carriagereturn.nl"],
-        "user-agent": ["curl/8.7.1"],
-        "x-amzn-tls-cipher-suite": ["TLS_AES_128_GCM_SHA256"],
-        "x-amzn-tls-kx": ["x25519"],
-        "x-amzn-tls-version": ["TLSv1.3"],
-        "x-amzn-trace-id": ["Root=1-6b1e6cc0-64cb91147df8a9031a7b76fb"],
-        "x-forwarded-for": ["1.2.3.4"],
-        "x-forwarded-port": ["443"],
-        "x-forwarded-proto": ["https"]
-    },
-    "isBase64Encoded": false,
-    "body": "",
-    "requestContext": {
-        "elb": {
-            "targetGroupArn": "arn:aws:elasticloadbalancing:eu-west-1:123456789012:targetgroup/pq-stat/a432662828d19e12"
-        }
-    }
-}
-```
+**It's the key exchange that's post-quantum here, not TLS as a whole.**
+TLS 1.3's protocol, certificates, and symmetric ciphers are unchanged;
+only the key-exchange step gets a quantum-resistant upgrade, and only if
+both the server's policy *and* the connecting client support it.
 
-The `x-amzn-tls-*` headers are present because
-`LoadBalancerAttributes` on the ALB has the two opt-in flags enabled
+This repo demonstrates:
+- Where that key exchange is actually visible
+- How to tell, from the command line, whether a given client used it.
+- How to detect and investigate clients that are still falling back to
+  classical key exchange.
 
-* `routing.http.x_amzn_tls_kx.enabled`
-*  `routing.http.x_amzn_tls_version_and_cipher_suite.enabled`
-
-Without them these headers would not be there, regardless of what the
-client negotiated.
-
-
-`x25519` is the classical-only group, not a PQ hybrid
-(`X25519MLKEM768` / `SecP256r1MLKEM768` would indicate PQ). This is the
-client's limit, not the server's: the test client here is `curl/8.7.1` backed by LibreSSL, which doesn't offer ML-KEM groups during the handshake. The ALB's security policy (`ELBSecurityPolicy-TLS13-1-3-PQ-2025-09`) is willing to negotiate PQ — it just can't negotiate what the client never offers.
-
-Found matching entry from ALB logs:
+## Deploying
 
 ```
-aws logs tail "/aws/alb/pq/connection" --since 5m --follow
-...
-{ "time":"2026-12-13T10:00:32.697665Z",
-  "client_ip":"1.2.3.4",
-  "client_port":"59676",
-  "listener_port":"443",
-  "tls_protocol":"TLSv1.3",
-  "tls_cipher":"TLS_AES_128_GCM_SHA256",
-  "tls_handshake_latency":"0.058",
-  "tls_verify_status":"Success",
-  "conn_trace_id":"TID_ff86e06307684745b5a3fda66ae4e18c",
-  "tls_keyexchange":"x25519",
-  "elb":"app/pq-alb/9c5a29fe4e8ae43e"
-}
+aws cloudformation deploy \
+  --stack-name <stack-name> \
+  --template-file template.yaml \
+  --capabilities CAPABILITY_IAM CAPABILITY_AUTO_EXPAND \
+  --parameter-overrides \
+      DomainName=<your-domain> \
+      HostedZoneId=<your-hosted-zone-id>
 ```
 
-`tls_keyexchange: x25519` agrees with the Lambda's
-`x-amzn-tls-kx` header.
+**Requirements:** a Route 53 public hosted zone already in the account for a domain you control.
 
-`curl` was limited by its TLS backend (LibreSSL via
-SecureTransport), not by `curl` itself — Homebrew's `openssl@3` here is
-**3.5.2**, which added native ML-KEM support. `openssl s_client` can
-negotiate PQ directly to demostrate how post quantum key exchange shows:
+**Parameters:**
+
+| Parameter | Required? | What it does |
+|---|---|---|
+| `DomainName` | yes | FQDN to create (e.g. `app.example.com`), no trailing dot. Must fall within the hosted zone below. |
+| `HostedZoneId` | yes | The Route 53 public hosted zone `DomainName` belongs to. Rendered as a dropdown of existing hosted zones in the console — no need to look up the zone ID by hand. |
+| `AlbSecurityPolicy` | no | ALB HTTPS listener's TLS security policy. Defaults to the strictest post-quantum policy, `ELBSecurityPolicy-TLS13-1-3-PQ-2025-09`. |
+| `AllowedCidr` | no | Restricts ALB ingress (ports 80/443) to one CIDR block. Left empty, defaults to `0.0.0.0/0`. |
+
+**What it creates:**
+
+* VPC with two public subnets
+* Internet-facing ALB (HTTP listener redirecting to HTTPS)
+* ACM certificate (DNS-validated against the hosted zone above)
+* Matching Route 53 alias record
+* Lambda function (Python, inline via the SAM transform) that echoes back the requests
+* CloudWatch Log-groups (access + connection logs, 1-day retention)
+* Legacy-key-exchange metric filter for ALB logs and alarm
+* CloudWatch dashboard
+
+**Outputs:** `SiteUrl` (the deployed HTTPS URL) and `LogGroupName` (the
+access log group's name).
+
+## Where the key exchange shows up
+
+Key exchange shows up in two places, both require opting in:
+
+1. **Request headers** (`x-amzn-tls-kx`, `x-amzn-tls-version`,
+   `x-amzn-tls-cipher-suite`), injected into every request ALB forwards to
+   a target, but only once two load balancer attributes are enabled. The
+   demo's Lambda echoes these back in its JSON response for inspection:
+
+   <a href="lambda-response.png"><img src="lambda-response.png" width="480" alt="Lambda response JSON showing x-amzn-tls-kx, x-amzn-tls-version and x-amzn-tls-cipher-suite headers"></a>
+
+   *(click to zoom)*
+
+2. **ALB connection logs** — a separate log type from the familiar access
+   logs, with its own field `tls_keyexchange`. Access logs never carry
+   this field, regardless of configuration.
+
+Both are disabled by default. This template enables them (see
+`template.yaml`: `LoadBalancerAttributes` on the `LoadBalancer` resource,
+and the `AlbConnectionLog*` resources).
+
+## Checking from the command line
+
+Many `curl` builds don't support ML-KEM and will negotiate classic key-exchange.
+To verify a post-quantum handshake, use `openssl s_client` with OpenSSL 3.5+,
+which added native ML-KEM support:
 
 ```
-openssl list -tls-groups
-...:MLKEM512:MLKEM768:MLKEM1024:SecP256r1MLKEM768:X25519MLKEM768:SecP384r1MLKEM1024
+$ openssl list -tls-groups | tr ':' '\n' | grep MLKEM
+MLKEM512
+MLKEM768
+MLKEM1024
+SecP256r1MLKEM768
+X25519MLKEM768
+SecP384r1MLKEM1024
 ```
 
-Negotiate a post quantum hybrid handshake explicitly with `-groups`, and send a real HTTP request over it:
-
 ```
-printf 'GET / HTTP/1.1\r\nHost: pq.carriagereturn.nl\r\nConnection: close\r\n\r\n' | \
-  /opt/homebrew/bin/openssl s_client -connect pq.carriagereturn.nl:443 \
-  -servername pq.carriagereturn.nl -groups X25519MLKEM768 -tls1_3 -quiet
+$ printf 'GET / HTTP/1.1\r\nHost: <your-domain>\r\nConnection: close\r\n\r\n' | \
+  openssl s_client -connect <your-domain>:443 -servername <your-domain> \
+  -groups X25519MLKEM768 -tls1_3 -quiet
+depth=2 C=US, O=Amazon, CN=Amazon Root CA 1
+verify return:1
+depth=1 C=US, O=Amazon, CN=Amazon RSA 2048 S25
+verify return:1
+depth=0 CN=<your-domain>
+verify return:1
 HTTP/1.1 200 OK
-...
-"x-amzn-tls-kx": ["X25519MLKEM768"],
-"x-amzn-tls-version": ["TLSv1.3"],
-"x-amzn-tls-cipher-suite": ["TLS_AES_128_GCM_SHA256"],
-```
+Server: awselb/2.0
+Content-Type: application/json
+Content-Length: 807
 
-And the matching connection log entry from Cloudwatch Logs:
-
-```json
 {
-...
-"tls_protocol":"TLSv1.3",
-"tls_cipher":"TLS_AES_128_GCM_SHA256",
-"tls_verify_status":"Success",
-"tls_keyexchange":"X25519MLKEM768",
-...
+  "httpMethod": "GET",
+  "path": "/",
+  "multiValueHeaders": {
+    "host": ["<your-domain>"],
+    "x-amzn-tls-cipher-suite": ["TLS_AES_128_GCM_SHA256"],
+    "x-amzn-tls-kx": ["X25519MLKEM768"],
+    "x-amzn-tls-version": ["TLSv1.3"],
+    ...
+  },
+  "body": "",
+  ...
 }
 ```
 
-## Tracking legacy (non-PQ) clients: metric filter + alarm
+`x-amzn-tls-kx: X25519MLKEM768` confirms the hybrid post-quantum group was
+actually negotiated — compare against a plain `curl` request to the same
+endpoint, which will show a classic group like `x25519` instead.
 
-Manually tailing logs doesn't scale, so `template.yaml` also defines a
-CloudWatch metric filter and alarm on `/aws/alb/pq/connection` to flag
-classical-only key exchange automatically.
+## Detecting legacy (non-PQ) clients
 
-**Metric filter** (`LegacyKeyExchangeMetricFilter`): counts connection log
-entries where `tls_keyexchange` is a completed, classical-only TLS 1.3
-group:
+A PQ security policy only makes the ALB willing to negotiate post-quantum
+key exchange — a client without ML-KEM falls back
+to classic key exchange, and the handshake still succeeds silently, with
+no error logged. To answer questions *has this happened recently*, and
+*who's causing it* template created a dashboard with alarm widget
+for yes/no, metric graph for frequency, log table for the individual
+connections. `find_legacy_clients.sh` shows the user-agents who continue
+using classic key exchange.
 
-```
-{ $.tls_keyexchange = "x25519" || $.tls_keyexchange = "secp256r1" ||
-  $.tls_keyexchange = "secp384r1" || $.tls_keyexchange = "secp521r1" }
-```
+<a href="dashboard.png"><img src="dashboard.png" width="480" alt="CloudWatch dashboard showing alarm status, legacy key exchange count metric, and a table of recent legacy connection events"></a>
 
-JSON metric filter patterns can't express "does not contain MLKEM", so this
-matches the closed set of classical group names TLS 1.3 can fall back to
-instead — every PQ hybrid group (`X25519MLKEM768`, `SecP256r1MLKEM768`,
-`SecP384r1MLKEM1024`) contains `MLKEM` and so never matches any of these
-exact values. `DefaultValue: 0` means a period with no matches still
-produces a real `0` datapoint, not silence.
+  *(click to zoom)*
 
-Published metric: `LegacyKeyExchangeCount` in namespace `pq/TLS`.
-
-**Alarm** (`LegacyKeyExchangeAlarm`): `Period: 300` (5 min),
-`EvaluationPeriods: 288` (288 × 5 min = 1 day), `DatapointsToAlarm: 1`,
-`Statistic: Sum`, `Threshold: 0`, `ComparisonOperator: GreaterThanThreshold`.
-In practice: ALARM fires as soon as any single 5-minute bucket in the
-trailing day has a legacy handshake; OK once a full day passes with none.
-`TreatMissingData: ignore` means if the metric never fires at all, the
-alarm holds whatever state it was last in instead of flipping to
-INSUFFICIENT_DATA. No alarm actions or SNS topic are attached — this is
-visibility only, via the CloudWatch console/API.
-
-300 × 288 = 86400 is deliberate, not arbitrary: CloudWatch caps
-`Period × EvaluationPeriods` at 86400 (1 day) for any alarm using
-`Period < 3600`. A 7-day lookback at 5-minute granularity isn't possible in
-a single alarm — it would need `Period ≥ 3600` instead, trading
-responsiveness for a longer window. 1 day was chosen to match the
-log groups' own 1-day retention.
-
-**Verified live** (2026-12-13): sent 3 plain `curl` requests (classical
-`x25519`, same as throughout this README). Within about 90 seconds of the
-connection log entries landing, the alarm transitioned:
-
-```
-INSUFFICIENT_DATA -> ALARM
-"Threshold Crossed: 2 out of the last 288 datapoints
- [3.0 (11:50:00), 3.0 (11:35:00)] were greater than the threshold (0.0)
- (minimum 1 datapoint for OK -> ALARM transition)."
-```
-
-**Comment:** the metric genuinely has no memory of log retention — a
-metric filter emits its datapoint at ingestion time, and that datapoint
-then lives on in CloudWatch metrics storage (15-day retention at 1-minute
-resolution) independent of how long the underlying log line survives.
-Deleting the 1-day-old log line tomorrow does not delete today's metric
-datapoint. Also worth knowing: a brand-new alarm with a long `Period`
-(we first tried `Period: 604800`, `EvaluationPeriods: 1` for a native
-7-day window) only gets evaluated once per period — so a week-long-period
-alarm could sit unnoticed for up to 7 days before its first real check,
-reporting `INSUFFICIENT_DATA: Unchecked: Initial alarm creation` the whole
-time even with qualifying data already in the metric. The 5-minute-period
-version above avoids that entirely.
-
-## Dashboard
-
-`LegacyKeyExchangeDashboard` (CloudWatch dashboard `pq-pq-tls`) gives an
-at-a-glance view without running any command:
-
-1. **Alarm widget** — `LegacyKeyExchangeAlarm`'s live state (ALARM/OK/
-   INSUFFICIENT_DATA).
-2. **Metric widget** — `LegacyKeyExchangeCount` as a time series (5-min
-   period, Sum), the same data the alarm evaluates.
-3. **Log table widget** — a Logs Insights query against
-   `AlbConnectionLogGroup` alone, filtered to the same classical-group
-   match used by the metric filter, showing the most recent 50 legacy
-   connection events: `time`, `client_ip`, `tls_keyexchange`,
-   `tls_protocol`, `conn_trace_id`, `@aws.region`, `@aws.tag.Name`.
-   `@aws.region` and `@aws.tag.Name` are metadata CloudWatch attaches to
-   vended-log entries automatically (confirmed live: `eu-west-1` and
-   `pq-alb`) — not fields in the raw log line itself, but queryable with
-   `fields` like any other.
-
-**Deliberately missing: `user_agent`.** A Logs Insights dashboard widget
-queries one log group's raw fields at a time, with no relational join
-across log groups — so this widget can only ever show what's already on
-each connection log line, and `user_agent` lives in the separate access
-log group. That's why it was ruled out for *this* widget and handled by a
-script instead (below), rather than trying to fake it with a second,
-un-joined widget next to this one.
-
-## Identifying who the legacy clients are
-
-Knowing a legacy connection happened isn't the same as knowing who to tell
-to upgrade. Connection logs carry `client_ip`, `tls_keyexchange`, and
-`conn_trace_id`, but not `user_agent` — that field only exists in **access**
-logs (`/aws/alb/pq`). The two log types share `conn_trace_id`, so joining on
-it gets you from "a legacy handshake happened" to "here's the browser/tool
-that did it."
-
-**`find_legacy_clients.sh`** (next to this README) wraps the two-query
-workflow: queries the connection log group for legacy `tls_keyexchange`
-values, collects their `conn_trace_id`s, queries the access log group for
-those same IDs, joins the two result sets on `conn_trace_id` in `jq`, and
-prints the result grouped by `user_agent`. Requires only `aws` CLI and
-`jq` — no Python, no extra dependencies.
+The dashboard's log table can't show *who* a legacy client is — connection
+logs have `client_ip` and `tls_keyexchange` but not `user_agent`, which
+only exists in the separate access log group. For that, use:
 
 ```
 ./find_legacy_clients.sh \
-  --profile admin --region eu-west-1 \
-  --connection-log-group /aws/alb/pq/connection \
-  --access-log-group /aws/alb/pq \
+  --profile <profile> --region <region> \
+  --connection-log-group <connection-log-group> \
+  --access-log-group <access-log-group> \
   --days 1
 ```
 
-Run for real against live traffic on 2026-12-13:
+This script joins the two log groups on `conn_trace_id` (a field they
+share) and prints legacy connections grouped by `user_agent` — the actual
+list of who to tell to upgrade. Sample output from a real run:
 
 ```
 Legacy (non-PQ) connections in the last 1 day(s): 15
@@ -227,43 +166,46 @@ curl/8.7.1  (15 connection(s))
     2026-12-13T08:22:50.221470Z  1.2.3.4  x25519
     2026-12-13T08:22:54.810912Z  1.2.3.4  x25519
     2026-12-13T08:23:03.662574Z  1.2.3.4  x25519
-    ... (15 total)
+    2026-12-13T09:47:39.973600Z  1.2.3.4  x25519
+    2026-12-13T09:59:17.665733Z  1.2.3.4  x25519
+    2026-12-13T10:00:32.697665Z  1.2.3.4  x25519
+    2026-12-13T10:00:33.009918Z  1.2.3.4  x25519
+    2026-12-13T10:48:11.023322Z  1.2.3.4  x25519
+    2026-12-13T10:48:11.485951Z  1.2.3.4  x25519
+    2026-12-13T11:36:07.707781Z  1.2.3.4  x25519
+    2026-12-13T11:36:09.968957Z  1.2.3.4  x25519
+    2026-12-13T11:36:12.201750Z  1.2.3.4  x25519
+    2026-12-13T11:54:17.017052Z  1.2.3.4  x25519
+    2026-12-13T11:54:19.473356Z  1.2.3.4  x25519
+    2026-12-13T11:54:21.735849Z  1.2.3.4  x25519
 ```
 
-**Comment:** all 15 legacy connections joined cleanly and traced back to
-`user_agent: curl/8.7.1` — every classical-key-exchange test request sent
-throughout this README, correctly aggregated into one entry instead of 15
-separate log lines. In a real fleet with mixed traffic, this output is
-literally the outreach list: one line per distinct user agent, with a
-count and the timestamp/IP of each occurrence, so you know which
-browser/library versions are still negotiating classically and when they
-last connected.
+In a fleet with mixed traffic, this groups by every distinct user agent
+seen, so each line is effectively an outreach entry: who's still on
+classic-only key exchange, how often, and when they last connected.
 
-If a connection log entry has no matching access log entry (e.g. a health
-check or probe with no corresponding HTTP request, or a request that fell
-outside the `--days` window on the access-log side), the script reports it
-separately under "no matching access log entry" rather than silently
-dropping it.
+## Files
 
-Not scheduled — run on demand for now. Turning this into a recurring
-report (EventBridge + Lambda running the same two queries, writing results
-to S3 or notifying a channel) is a reasonable next step if this becomes a
-regular need, but isn't built yet. See "Automating this" below for the
-fuller plan.
+| File | What it is |
+|---|---|
+| `template.yaml` | The full CloudFormation stack: VPC, ALB, ACM cert, Lambda backend, log pipelines, metric filter, alarm, dashboard. |
+| `find_legacy_clients.sh` | Joins connection + access logs to identify legacy clients by user agent. Needs only `aws` CLI and `jq`. |
+| `dashboard.png`, `lambda-response.png` | Screenshots referenced above. |
+| `README.md` | This file. |
 
-### Automating this (not yet built)
+## Notes and gotchas
 
-1. **EventBridge scheduled rule** (e.g. daily) triggering a Lambda that
-   runs the same two-query logic as `find_legacy_clients.sh` via the
-   `logs:StartQuery`/`GetQueryResults` API, scoped by IAM to the two log
-   group ARNs.
-2. **Report destination** — S3 (dated JSON/CSV, queryable later) and/or
-   SNS/Slack for a short summary. This is a separate decision from the
-   alarm's "no actions" choice above: the alarm is for alerting, this
-   would be an informational report.
-3. Keep the report's lookback window aligned with the alarm's (currently
-   1 day), so both describe the same period.
-4. The at-a-glance-browsing step is already built — see "Dashboard" above.
-   This remaining plan is only for the user-agent-level detail, which the
-   dashboard can't show.
-
+- A CloudWatch alarm with a long `Period` (e.g. a native 7-day window) is
+  only evaluated once per period — it can sit in `INSUFFICIENT_DATA` for
+  up to that long even with qualifying data already present. This
+  template uses a short period (5 min) with enough evaluation periods to
+  cover a day instead, trading maximum lookback for fast detection.
+- A metric filter's datapoints live on in CloudWatch metrics (15-day
+  retention) independently of log retention — deleting an old log line
+  doesn't delete the metric data point it already produced.
+- JSON metric filter patterns can't express "does not contain X", so the
+  filter matches the closed set of known classical group names instead of
+  trying to exclude `MLKEM`.
+- A CloudWatch dashboard's Logs Insights widgets can only query one log
+  group's own fields — no relational join across log groups — which is
+  why the dashboard can't show `user_agent` and the script exists.

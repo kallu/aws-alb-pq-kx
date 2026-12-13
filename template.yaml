@@ -408,7 +408,7 @@ Resources:
       LoadBalancerAttributes:
         # Injects x-amzn-tls-kx (negotiated key exchange group, including PQ
         # hybrid groups) and x-amzn-tls-version-and-cipher-suite into every
-        # request forwarded to targets, so the stat Lambda can report them.
+        # request forwarded to targets, so the Lambda can report them.
         - Key: routing.http.x_amzn_tls_kx.enabled
           Value: 'true'
         - Key: routing.http.x_amzn_tls_version_and_cipher_suite.enabled
@@ -445,7 +445,7 @@ Resources:
           TargetGroupArn: !Ref StatTargetGroup
 
   # ---------------------------------------------------------------------
-  # /stat Lambda
+  # Lambda target: handles every HTTPS request (all paths)
   # ---------------------------------------------------------------------
 
   StatFunction:
@@ -477,12 +477,7 @@ Resources:
                 'statusDescription': '200 OK',
                 'isBase64Encoded': False,
                 'multiValueHeaders': {
-                    'Content-Type': ['application/json'],
-                    # Wildcard so the demo page can be opened from file://
-                    # (browsers send "Origin: null" there, which "*" also
-                    # matches) as well as from any https:// host.
-                    'Access-Control-Allow-Origin': ['*'],
-                    'Access-Control-Allow-Methods': ['GET']
+                    'Content-Type': ['application/json']
                 },
                 'body': body
             }
@@ -523,3 +518,7 @@ Outputs:
   LogGroupName:
     Description: CloudWatch Logs group receiving ALB access logs
     Value: !Ref AlbLogGroup
+
+  DashboardUrl:
+    Description: Console URL of the CloudWatch dashboard
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards/dashboard/${LegacyKeyExchangeDashboard}'

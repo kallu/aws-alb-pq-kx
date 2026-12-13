@@ -53,8 +53,9 @@ aws cloudformation deploy \
 * Legacy-key-exchange metric filter for ALB logs and alarm
 * CloudWatch dashboard
 
-**Outputs:** `SiteUrl` (the deployed HTTPS URL) and `LogGroupName` (the
-access log group's name).
+**Outputs:** `SiteUrl` (the deployed HTTPS URL), `LogGroupName` (the
+access log group's name) and `DashboardUrl` (console link to the CloudWatch
+dashboard).
 
 ## Where the key exchange shows up
 
